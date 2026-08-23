@@ -84,9 +84,14 @@ def add_primitive(
 
 
 @mcp.tool()
-def delete_object(name: str) -> dict:
-    """Delete the named object from the scene."""
-    return _call("delete_object", name=name)
+def delete_object(name: str, confirm: bool = False) -> dict:
+    """Delete the named object from the scene. Irreversible.
+
+    The bridge refuses this without confirm=True. Never set confirm=True
+    on your own judgment - ask the user in chat which object to delete and
+    get an explicit yes first, every time.
+    """
+    return _call("delete_object", name=name, confirm=confirm)
 
 
 @mcp.tool()
@@ -106,6 +111,75 @@ def set_material_color(
 ) -> dict:
     """Set an object's material to a flat color. color is [r, g, b] or [r, g, b, a], each 0..1."""
     return _call("set_material_color", object_name=object_name, color=color, material_name=material_name)
+
+
+@mcp.tool()
+def add_light(
+    kind: str = "point",
+    name: Optional[str] = None,
+    location: Optional[list[float]] = None,
+    energy: float = 1000.0,
+    color: Optional[list[float]] = None,
+) -> dict:
+    """Add a light to the scene. kind: one of point, sun, spot, area. energy in watts."""
+    return _call(
+        "add_light",
+        kind=kind,
+        name=name,
+        location=location or [0, 0, 5],
+        energy=energy,
+        color=color or [1, 1, 1],
+    )
+
+
+@mcp.tool()
+def add_camera(
+    name: Optional[str] = None,
+    location: Optional[list[float]] = None,
+    rotation: Optional[list[float]] = None,
+    set_active: bool = True,
+) -> dict:
+    """Add a camera to the scene. set_active makes it the render camera."""
+    return _call(
+        "add_camera",
+        name=name,
+        location=location or [0, -10, 5],
+        rotation=rotation or [1.1, 0, 0],
+        set_active=set_active,
+    )
+
+
+@mcp.tool()
+def point_camera_at(camera_name: str, target_name: str) -> dict:
+    """Aim a camera at an object using a Track To constraint."""
+    return _call("point_camera_at", camera_name=camera_name, target_name=target_name)
+
+
+@mcp.tool()
+def add_modifier(object_name: str, kind: str, **params: Any) -> dict:
+    """Add a non-destructive modifier to an object.
+
+    kind: one of solidify, subsurf, mirror, bevel, array. Extra kwargs are
+    kind-specific: solidify(thickness), subsurf(levels), mirror(axis: X/Y/Z),
+    bevel(width, segments), array(count, relative_offset=[x,y,z]).
+    """
+    return _call("add_modifier", object_name=object_name, kind=kind, **params)
+
+
+@mcp.tool()
+def duplicate_object(
+    name: str, new_name: Optional[str] = None, location_offset: Optional[list[float]] = None
+) -> dict:
+    """Duplicate an object (mesh data included), offsetting the copy's location."""
+    return _call(
+        "duplicate_object", name=name, new_name=new_name, location_offset=location_offset or [0, 0, 0]
+    )
+
+
+@mcp.tool()
+def set_world_background(color: Optional[list[float]] = None) -> dict:
+    """Set the world/environment background color. color is [r, g, b] or [r, g, b, a], each 0..1."""
+    return _call("set_world_background", color=color or [0.05, 0.05, 0.05])
 
 
 @mcp.tool()
@@ -130,8 +204,35 @@ def render_scene(
 
 @mcp.tool()
 def get_viewport_screenshot(filename: str = "screenshot.png", max_size: int = 800) -> dict:
-    """Capture the current 3D viewport to a PNG, downscaled to max_size on its long edge."""
+    """Capture the current 3D viewport to a PNG, downscaled to max_size on its long edge.
+
+    Only works against the GUI addon bridge (a real viewport exists). Against
+    the headless Docker bridge, use get_scene_preview instead.
+    """
     return _call("get_viewport_screenshot", filename=filename, max_size=max_size)
+
+
+@mcp.tool()
+def get_scene_preview(filename: str = "preview.png", max_size: int = 640) -> dict:
+    """Quick low-res render as a stand-in for a viewport screenshot.
+
+    Only works against the headless Docker bridge, which has no live
+    viewport to screenshot. Against the GUI addon bridge, use
+    get_viewport_screenshot instead.
+    """
+    return _call("get_scene_preview", filename=filename, max_size=max_size)
+
+
+@mcp.tool()
+def save_scene(confirm: bool = False) -> dict:
+    """Save the current scene to /data/scene.blend, overwriting any prior save.
+
+    Only works against the headless Docker bridge - that's what makes scene
+    state survive a container restart. The bridge refuses this without
+    confirm=True. Never set confirm=True on your own judgment - ask the
+    user in chat first, every time.
+    """
+    return _call("save_scene", confirm=confirm)
 
 
 def main() -> None:

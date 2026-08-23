@@ -9,6 +9,7 @@ bl_info = {
 }
 
 import bpy
+import datetime
 import json
 import os
 import queue
@@ -18,17 +19,37 @@ import threading
 HOST = "127.0.0.1"
 PORT = 9876
 
+# Commands that mutate/destroy something irreversible from the user's chair.
+# The bridge itself refuses these unless the request carries confirm=True -
+# server.py never sets that without the model asking the user in chat first.
+CONFIRM_REQUIRED = {"delete_object"}
+
 
 def _clamp(value, lo, hi):
     return max(lo, min(hi, value))
 
 
-def _safe_output_path(filename):
-    filename = os.path.basename(str(filename)) or "output.png"
+def _output_dir():
     blend_dir = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else bpy.app.tempdir
     out_dir = os.path.join(blend_dir, "rippercli_outputs")
     os.makedirs(out_dir, exist_ok=True)
-    return os.path.join(out_dir, filename)
+    return out_dir
+
+
+def _safe_output_path(filename):
+    filename = os.path.basename(str(filename)) or "output.png"
+    return os.path.join(_output_dir(), filename)
+
+
+def _log_audit(cmd_type, params, outcome):
+    """Append every command attempt - allowed, blocked, or errored - to a
+    plain-text log so nothing runs invisibly. Never raises."""
+    try:
+        line = f"{datetime.datetime.now().isoformat()} | {cmd_type} | {outcome} | {json.dumps(params, default=str)}\n"
+        with open(os.path.join(_output_dir(), "audit.log"), "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
 
 
 def _vec3(params, key, default):
@@ -97,6 +118,8 @@ def h_add_primitive(params):
 
 
 def h_delete_object(params):
+    if params.get("confirm") is not True:
+        raise ValueError("Refusing to delete without confirm=True - ask the user to confirm first.")
     name = str(params.get("name", ""))
     obj = bpy.data.objects.get(name)
     if obj is None:
@@ -156,6 +179,141 @@ def h_set_material_color(params):
     return {"object": obj.name, "material": mat.name, "color": [r, g, b, a]}
 
 
+LIGHT_KINDS = {"POINT", "SUN", "SPOT", "AREA"}
+
+
+def h_add_light(params):
+    kind = str(params.get("kind", "point")).upper()
+    if kind not in LIGHT_KINDS:
+        raise ValueError(f"Unknown light kind {kind!r}. Choose from {sorted(LIGHT_KINDS)}")
+    location = _vec3(params, "location", (0.0, 0.0, 5.0))
+    energy = _clamp(float(params.get("energy", 1000.0)), 0.0, 100000.0)
+    color = params.get("color", [1.0, 1.0, 1.0])
+    if not isinstance(color, (list, tuple)) or len(color) != 3:
+        raise ValueError("'color' must be [r, g, b], each 0..1")
+    r, g, b = (_clamp(float(c), 0.0, 1.0) for c in color)
+    name = params.get("name")
+
+    light_data = bpy.data.lights.new(name=name or f"{kind.title()}Light", type=kind)
+    light_data.energy = energy
+    light_data.color = (r, g, b)
+    light_obj = bpy.data.objects.new(name=light_data.name, object_data=light_data)
+    bpy.context.collection.objects.link(light_obj)
+    light_obj.location = location
+    return {"name": light_obj.name, "kind": kind}
+
+
+def h_add_camera(params):
+    location = _vec3(params, "location", (0.0, -10.0, 5.0))
+    rotation = _vec3(params, "rotation", (1.1, 0.0, 0.0))
+    name = params.get("name")
+    set_active = bool(params.get("set_active", True))
+
+    cam_data = bpy.data.cameras.new(name=name or "Camera")
+    cam_obj = bpy.data.objects.new(name=cam_data.name, object_data=cam_data)
+    bpy.context.collection.objects.link(cam_obj)
+    cam_obj.location = location
+    cam_obj.rotation_euler = rotation
+    if set_active:
+        bpy.context.scene.camera = cam_obj
+    return {"name": cam_obj.name}
+
+
+def h_point_camera_at(params):
+    camera_name = str(params.get("camera_name", ""))
+    target_name = str(params.get("target_name", ""))
+    cam_obj = bpy.data.objects.get(camera_name)
+    if cam_obj is None or cam_obj.type != "CAMERA":
+        raise ValueError(f"No camera named {camera_name!r}")
+    target_obj = bpy.data.objects.get(target_name)
+    if target_obj is None:
+        raise ValueError(f"No object named {target_name!r}")
+
+    for c in list(cam_obj.constraints):
+        if c.type == "TRACK_TO":
+            cam_obj.constraints.remove(c)
+    con = cam_obj.constraints.new(type="TRACK_TO")
+    con.target = target_obj
+    con.track_axis = "TRACK_NEGATIVE_Z"
+    con.up_axis = "UP_Y"
+    return {"camera": cam_obj.name, "target": target_obj.name}
+
+
+MODIFIER_KINDS = {"solidify", "subsurf", "mirror", "bevel", "array"}
+
+
+def h_add_modifier(params):
+    obj_name = str(params.get("object_name", ""))
+    obj = bpy.data.objects.get(obj_name)
+    if obj is None:
+        raise ValueError(f"No object named {obj_name!r}")
+    kind = str(params.get("kind", "")).lower()
+    if kind not in MODIFIER_KINDS:
+        raise ValueError(f"Unknown modifier kind {kind!r}. Choose from {sorted(MODIFIER_KINDS)}")
+
+    if kind == "solidify":
+        mod = obj.modifiers.new(name="Solidify", type="SOLIDIFY")
+        mod.thickness = _clamp(float(params.get("thickness", 0.05)), -10.0, 10.0)
+    elif kind == "subsurf":
+        mod = obj.modifiers.new(name="Subdivision", type="SUBSURF")
+        mod.levels = int(_clamp(params.get("levels", 2), 0, 6))
+    elif kind == "mirror":
+        mod = obj.modifiers.new(name="Mirror", type="MIRROR")
+        axis = str(params.get("axis", "X")).upper()
+        if axis not in {"X", "Y", "Z"}:
+            raise ValueError("'axis' must be one of X, Y, Z")
+        mod.use_axis = (axis == "X", axis == "Y", axis == "Z")
+    elif kind == "bevel":
+        mod = obj.modifiers.new(name="Bevel", type="BEVEL")
+        mod.width = _clamp(float(params.get("width", 0.02)), 0.0, 5.0)
+        mod.segments = int(_clamp(params.get("segments", 2), 1, 12))
+    else:  # array
+        mod = obj.modifiers.new(name="Array", type="ARRAY")
+        mod.count = int(_clamp(params.get("count", 2), 1, 100))
+        mod.relative_offset_displace = _vec3(params, "relative_offset", (1.0, 0.0, 0.0))
+
+    return {"object": obj.name, "modifier": mod.name, "kind": kind}
+
+
+def h_duplicate_object(params):
+    name = str(params.get("name", ""))
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        raise ValueError(f"No object named {name!r}")
+    new_obj = obj.copy()
+    if obj.data is not None:
+        new_obj.data = obj.data.copy()
+    new_name = params.get("new_name")
+    if new_name:
+        new_obj.name = str(new_name)[:63]
+    offset = _vec3(params, "location_offset", (0.0, 0.0, 0.0))
+    new_obj.location = (
+        obj.location.x + offset[0],
+        obj.location.y + offset[1],
+        obj.location.z + offset[2],
+    )
+    bpy.context.collection.objects.link(new_obj)
+    return {"name": new_obj.name, "source": obj.name}
+
+
+def h_set_world_background(params):
+    color = params.get("color", [0.05, 0.05, 0.05])
+    if not isinstance(color, (list, tuple)) or len(color) not in (3, 4):
+        raise ValueError("'color' must be [r, g, b] or [r, g, b, a], each 0..1")
+    r, g, b = (_clamp(float(c), 0.0, 1.0) for c in color[:3])
+    a = _clamp(float(color[3]), 0.0, 1.0) if len(color) == 4 else 1.0
+
+    world = bpy.context.scene.world
+    if world is None:
+        world = bpy.data.worlds.new("World")
+        bpy.context.scene.world = world
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg is not None:
+        bg.inputs[0].default_value = (r, g, b, a)
+    return {"color": [r, g, b, a]}
+
+
 def h_render_scene(params):
     filename = params.get("filename", "render.png")
     resolution_x = int(_clamp(params.get("resolution_x", 1280), 64, 4096))
@@ -209,6 +367,12 @@ COMMANDS = {
     "delete_object": h_delete_object,
     "set_transform": h_set_transform,
     "set_material_color": h_set_material_color,
+    "add_light": h_add_light,
+    "add_camera": h_add_camera,
+    "point_camera_at": h_point_camera_at,
+    "add_modifier": h_add_modifier,
+    "duplicate_object": h_duplicate_object,
+    "set_world_background": h_set_world_background,
     "render_scene": h_render_scene,
     "get_viewport_screenshot": h_get_viewport_screenshot,
 }
@@ -288,15 +452,21 @@ class RipperCLIBridgeServer:
         holder = {}
 
         def job():
+            cmd_type = "<unparsed>"
+            params = {}
             try:
                 request_data = json.loads(line.decode("utf-8"))
-                cmd_type = request_data.get("type")
+                cmd_type = request_data.get("type", "<missing>")
                 params = request_data.get("params", {}) or {}
                 handler = COMMANDS.get(cmd_type)
                 if handler is None:
+                    _log_audit(cmd_type, params, "BLOCKED: not in whitelist")
                     raise ValueError(f"Unknown or disallowed command: {cmd_type!r}")
-                holder["response"] = {"status": "ok", "result": handler(params)}
+                result = handler(params)
+                _log_audit(cmd_type, params, "ok")
+                holder["response"] = {"status": "ok", "result": result}
             except Exception as e:
+                _log_audit(cmd_type, params, f"error: {e}")
                 holder["response"] = {"status": "error", "message": str(e)}
             finally:
                 done.set()
